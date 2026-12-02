@@ -13,6 +13,8 @@
 // match -> "Pan and cake make... pancake!" -> "Say it with me! Pancake!" -> listen (missed: "Listen! Pan! Cake!
 // Pancake! Your turn!" once more) -> praise -> "Ready? Let's go!" - and only then the next round starts (she holds
 // GameScene's 2.4 s timer). Quiet for 15 s -> she points at a card; 28 s -> the hint.
+// Her praise ("Yes!", "You did it!" ...) only at the first success of a game and every 3rd in a row (praise.ts, the
+// phonics games' shared rule of 2026-12-02); "Good try!" after two wrong tries is a miss's consolation, not praise: it stays.
 // Wrong answers are guided by voice, never by text (user: "틀렸을때도 튜터가 가이드 해줘야지 ... 텍스트로 나오는게
 // 아니라"): she names the two cards ("Sun! Cake! That's not a word!"); if one was right she puts it back ("Pan is
 // right!") and asks for its partner, pointing at the other column; otherwise 1st miss "Let's try again!", 2nd she
@@ -37,6 +39,7 @@ import type { HowTo } from './howto';
 import type { JumpButton } from './jump';
 import { canHear, hearText } from './apiSR';
 import { apiReady, canJudge, hearSay, type SayVerdict } from './sayJudge';
+import { Praise } from './praise';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;
@@ -245,6 +248,8 @@ export class Tutor {
   private bgmBase: number | null = null;
   trace: TraceEv[] = [];
   enabled = true;
+  /** which success gets a praise line (praise.ts): a right answer she confirms with "Yes!" and a said word */
+  private praise = new Praise();
 
   constructor(private glee: Glee, private hooks: TutorHooks) {
     // decode the lines every round uses ahead of time
@@ -265,6 +270,7 @@ export class Tutor {
     this.idle = 0; this.idleStage = 0; this.wrongs = 0;
     this.placing = false;
     this.jumpTold = false;
+    this.praise.reset();
     this.hooks.jump?.hide();
     this.teachOff();                                    // a Replay mid-explanation: the new game has its own board
   }
@@ -576,7 +582,9 @@ export class Tutor {
     const h = await this.listen(j, ms);
     if (!h || j.cancelled || this.scene?.busy) return;                  // silence: the child is playing with the cards
     if (heardCompound(h, pair)) {
-      if (!await this.say(j, ['yes', `r_${pair.result}`], id => { if (id === 'yes') this.glee.react('snap'); })) return;
+      // "Yes! Pancake!" - or just "Pancake!" when this success gets no praise line (praise.ts)
+      const lines = this.praise.success() ? ['yes', `r_${pair.result}`] : [`r_${pair.result}`];
+      if (!await this.say(j, lines, id => { if (id === lines[0]) this.glee.react('snap'); })) return;
       this.place(pair);
       return;
     }
@@ -586,6 +594,7 @@ export class Tutor {
     const side: 'L' | 'R' = lw ? 'L' : 'R';
     const c = this.card(w, side);
     const right = w === (side === 'L' ? pair.word1 : pair.word2);
+    if (!right) this.praise.miss();
     if (!await this.say(j, right ? [`w_${w}`] : [`w_${w}`, 'tryit'], () => { if (c) this.placeOne(c, side); })) return;
     await this.askPartner(j, pair, w, side === 'L' ? 'R' : 'L');
   }
@@ -602,13 +611,19 @@ export class Tutor {
     if (!target) { await this.guideMiss(j, pair); return; }
     const c = this.card(target, side);
     if (!c) return;
-    if (!await this.say(j, target === partner ? ['yes'] : [`w_${target}`, 'tryit'])) return;
+    // the partner: "Yes!" only when this success gets a praise line (praise.ts) - the card goes in either way
+    const right = target === partner;
+    if (!right) this.praise.miss();
+    if (!right || this.praise.success()) {
+      if (!await this.say(j, right ? ['yes'] : [`w_${target}`, 'tryit'])) return;
+    }
     this.placeOne(c, side);
   }
 
   /** she heard something that is not on the cards: "Hmm, not quite!" + help that grows with each miss */
   private async guideMiss(j: Job, pair: Pair) {
     this.wrongs++;
+    this.praise.miss();
     if (!await this.say(j, ['notquite'])) return;
     if (this.wrongs < 2) {
       const L = this.column('L'), R = this.column('R');
@@ -654,7 +669,7 @@ export class Tutor {
       const target = heardCompound(h, pair) ? (left ? pair.word2 : pair.word1) : words.find(x => heardWord(h, x));
       const c = target ? this.card(target, side) : null;
       if (!c) return;
-      if (target === (left ? pair.word2 : pair.word1)) await this.say(j, ['yes']);
+      if (target === (left ? pair.word2 : pair.word1) && this.praise.success()) await this.say(j, ['yes']);   // praise.ts
       if (!j.cancelled) this.placeOne(c, side);
     });
   }
@@ -663,6 +678,7 @@ export class Tutor {
   onWrong() {
     this.idle = 0;
     this.wrongs++;
+    this.praise.miss();
     const s = this.scene, pair = this.pair();
     const L = s?.selectedLeft, R = s?.selectedRight;
     this.run(2, 'wrong', async j => {
@@ -745,9 +761,11 @@ export class Tutor {
         const why = await this.sayTurn(j, pair);
         if (j.cancelled) return;
         end(why);
+        if (why === 'tries' || why === 'quiet' || why === 'jump') this.praise.miss();
         if (why === 'ok') {
+          // her cheer always; the praise line only when this success gets one (praise.ts)
           this.glee.react('cheer');
-          if (!await this.say(j, [this.pick('praise', ['praise1', 'praise2', 'praise3', 'praise4'])])) return;
+          if (this.praise.success() && !await this.say(j, [this.pick('praise', ['praise1', 'praise2', 'praise3', 'praise4'])])) return;
         } else if (why === 'nojudge') {
           if (!await this.wait(j, 1)) return;       // nothing to judge with: no turn, a moment with the new word
         }
@@ -784,7 +802,8 @@ export class Tutor {
         if (v === 'ok') return 'ok';
         if (v === 'nojudge') return 'nojudge';
         if (v === 'miss') {
-          if (++misses >= 2) { await this.say(t, ['nice2', `r_${pair.result}`]); return t.cancelled && jumped ? 'jump' : 'tries'; }   // "Good try! Pancake!"
+          this.praise.miss();
+          if (++misses >= 2) { await this.say(t, ['nice2', `r_${pair.result}`]); return t.cancelled && jumped ? 'jump' : 'tries'; }   // "Good try! Pancake!" (consolation: not gated)
           // "Listen! Pan! Cake! Pancake! Your turn!"
           prompt = ['listenup', `w_${pair.word1}`, `w_${pair.word2}`, `r_${pair.result}`, 'yourturn'];
         } else {
